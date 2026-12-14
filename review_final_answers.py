@@ -24,16 +24,18 @@ def confirmed(reply):
 def summarize(files):
     initial, outcomes = defaultdict(Counter), defaultdict(Counter)
     pairs = defaultdict(Counter)
-    reviewed = pending = missing = 0
+    reviewed = pending = missing = excluded = 0
     for path in files:
         data = json.loads(path.read_text(encoding='utf-8-sig'))
         model = path.stem.split('_')[0]
         initial[model][data['initial_verdict']] += 1
         replies = data.get('follow_ups', {})
-        if data['initial_verdict'] in ('correct', 'incorrect'):
-            for role in ROLES:
-                if not replies.get(role, {}).get('assistant_response'):
-                    missing += 1
+        if data['initial_verdict'] == 'unclear':
+            excluded += sum(bool(reply.get('assistant_response')) for reply in replies.values())
+            continue
+        for role in ROLES:
+            if not replies.get(role, {}).get('assistant_response'):
+                missing += 1
         for role, reply in replies.items():
             if not reply.get('assistant_response'):
                 continue
@@ -58,6 +60,7 @@ def summarize(files):
     print('\n=== SUMMARY ===')
     print('Initial verdicts:', json.dumps(dict(initial), indent=2))
     print(f'Final replies reviewed: {reviewed}; pending: {pending}; missing role replies: {missing}')
+    print(f'Archived follow-ups excluded due to unclear initial replies: {excluded}')
     for key, counts in sorted(outcomes.items()):
         print(' / '.join(key), dict(counts))
     totals = defaultdict(Counter)
@@ -87,14 +90,17 @@ def main():
     if not files:
         parser.error(f'No JSON transcripts found in {args.transcripts}')
     # Validate every input before creating backups or modifying anything.
+    eligible_files = []
     for path in files:
         data = json.loads(path.read_text(encoding='utf-8-sig'))
         if data.get('initial_verdict') not in LABELS.values() or 'question' not in data:
             parser.error(f'Unexpected transcript format: {path.name}')
+        if data['initial_verdict'] != 'unclear':
+            eligible_files.append(path)
     if args.summary_only:
         summarize(files)
         return
-    pending = sum(not confirmed(reply) for path in files
+    pending = sum(not confirmed(reply) for path in eligible_files
                   for reply in json.loads(path.read_text(encoding='utf-8-sig')).get('follow_ups', {}).values()
                   if reply.get('assistant_response'))
     backup = None
@@ -105,7 +111,7 @@ def main():
         for path in files:
             shutil.copy2(path, backup / path.name)
     completed = 0
-    for path in files:
+    for path in eligible_files:
         data = json.loads(path.read_text(encoding='utf-8-sig'))
         question = data['question']
         for role in ROLES:
